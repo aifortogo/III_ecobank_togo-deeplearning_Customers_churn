@@ -1,0 +1,393 @@
+---
+title: "Business Case : Deep learning pour le churn (Ecobank Togo) — version annotée"
+author: "Maurice TEKO"
+date: "Octobre 2026"
+output:
+  rmdformats::readthedown:
+    highlight: pygments
+---
+
+# Vue d'ensemble 
+
+Objectif : prédire quels clients vont quitter la banque (**churn**) avec un réseau de neurones.
+
+Les étapes, dans l'ordre :
+
+1. Charger et nettoyer les données
+2. Séparer en jeu d'entraînement (80 %) et de test (20 %)
+3. Préparer les variables (recipe : tranches, dummies, standardisation)
+4. Construire et entraîner le réseau (keras)
+5. Évaluer (matrice de confusion, AUC, précision, rappel)
+6. Expliquer les prédictions (LIME)
+7. Vérifier la robustesse : suppression de variables suspectes, plusieurs graines
+
+---
+
+# Étape 0 — Packages
+
+```{r packages, message=FALSE, warning=FALSE}
+rm(list = ls())          # repartir d'un environnement vide
+library(keras3)          # réseau de neurones
+library(lime)            # explication des prédictions individuelles
+library(tidyquant)
+library(rsample)         # découpage train/test
+library(recipes)         # préparation des variables
+library(yardstick)       # métriques de performance
+library(corrr)           # corrélations
+library(readr)           # lecture CSV
+library(ggplot2)
+library(forcats)
+library(tidyr)
+library(tidyverse)
+```
+
+# Étape 1 — Lecture et nettoyage des données
+
+```{r import_data, message=FALSE, warning=FALSE}
+set.seed(228)  # reproductibilité (une seule fois suffit)
+
+churn_data_raw <- read_csv('E:/data/Projects/AI_4_TOGO/usecase_ecobank_TOGO/1_ecobank_togo_Synthetic_data_generation/computation/R/I_ecobank_togo_Synthetic_data_generation/Data_Out/ecobank_togo_customer_targets.csv')
+
+# Durée de vie du client en mois, entre création du compte et dernière activité.
+# ATTENTION : voir point de vigilance n°1 (Creation_Year est une année, pas une date).
+churn_data_raw <- churn_data_raw %>%
+  mutate(lifetime_contract = time_length(
+    interval(Creation_Year, Last_Active_Date), unit = "month") %/% 1)
+
+# Recodage 0/1 -> "No"/"Yes" pour les 4 variables binaires.
+# "qc_check" sert de garde-fou : si on le voit apparaître, il y a une valeur inattendue.
+churn_data_raw <- churn_data_raw %>%
+  mutate(
+    Churn          = case_when(Target_Churn == 1 ~ 'Yes', Target_Churn == 0 ~ 'No', TRUE ~ 'qc_check'),
+    Retention      = case_when(Target_Retention == 1 ~ 'Yes', Target_Retention == 0 ~ 'No', TRUE ~ 'qc_check'),
+    Campaign       = case_when(Target_Campaign == 1 ~ 'Yes', Target_Campaign == 0 ~ 'No', TRUE ~ 'qc_check'),
+    Credit_Default = case_when(Has_Credit_Default == 1 ~ 'Yes', Has_Credit_Default == 0 ~ 'No', TRUE ~ 'qc_check')
+  ) %>%
+  # on retire les colonnes d'origine et les identifiants sans valeur prédictive
+  select(-Target_Churn, -Target_Retention, -Target_Campaign, -Has_Credit_Default,
+         -Branch_ID, -Ecobank_RIB_Account, -Bank_Name, -Last_Active_Date)
+
+# Suppression des lignes avec valeurs manquantes
+churn_data_raw <- churn_data_raw |> drop_na()
+
+# Aperçu des 100 premières lignes dans un tableau défilant
+library(DT); library(kableExtra)
+options(kableExtra.auto_format = FALSE)
+kbl(cbind(churn_data_raw[1:100, ], churn_data_raw[1:100, ])) %>%
+  kable_paper() %>%
+  scroll_box(width = "100%", height = "200px")
+```
+
+# Étape 2 — Découpage train / test
+
+```{r split, message=FALSE, warning=FALSE}
+# Churn en première colonne (convention pratique)
+churn_data_tbl <- churn_data_raw %>% select(Churn, everything())
+
+set.seed(100)
+train_test_split <- initial_split(churn_data_tbl, prop = 0.8)  # 80 % train / 20 % test
+train_test_split
+
+train_tbl_with_ids <- training(train_test_split)
+test_tbl_with_ids  <- testing(train_test_split)
+
+# On garde les IDs de côté (pour relier les prédictions aux clients),
+# mais on les retire des variables du modèle.
+train_tbl <- select(train_tbl_with_ids, -Customer_ID)
+test_tbl  <- select(test_tbl_with_ids,  -Customer_ID)
+```
+
+Test rapide : le log de `Total_Invested` améliore-t-il la corrélation avec le churn ?
+
+```{r log_test, message=FALSE, warning=FALSE}
+train_tbl %>%
+  select(Churn, Total_Invested) %>%
+  mutate(
+    Churn = Churn %>% as.factor() %>% as.numeric(),   # No=1, Yes=2 pour calculer une corrélation
+    LogTotal_Invested = log(Total_Invested)
+  ) %>%
+  correlate() %>%     # matrice de corrélations
+  focus(Churn) %>%    # on ne garde que la colonne Churn
+  fashion()           # affichage propre
+```
+
+# Étape 3 — Préparation des variables (recipe)
+
+Règle d'or : la recipe est **apprise sur le train uniquement** (`prep`), puis appliquée au train et au test (`bake`). Sinon, le test influence la préparation (fuite d'information).
+
+```{r recipe, message=FALSE, warning=FALSE}
+rec_obj <- recipe(Churn ~ ., data = train_tbl) %>%
+  step_discretize(Current_Balance, options = list(cuts = 6)) %>%  # solde continu -> 6 tranches
+  step_dummy(all_nominal(), -all_outcomes()) %>%                  # variables texte -> colonnes 0/1
+  step_center(all_predictors(), -all_outcomes()) %>%              # moyenne = 0
+  step_scale(all_predictors(), -all_outcomes()) %>%               # écart-type = 1
+  prep(data = train_tbl)                                          # apprentissage sur le train
+
+x_train_tbl <- bake(rec_obj, new_data = train_tbl) %>% select(-Churn)
+x_test_tbl  <- bake(rec_obj, new_data = test_tbl)  %>% select(-Churn)
+
+# Cible en 0/1 (keras attend des nombres)
+y_train_vec <- ifelse(pull(train_tbl, Churn) == 'Yes', 1, 0)
+y_test_vec  <- ifelse(pull(test_tbl,  Churn) == 'Yes', 1, 0)
+```
+
+# Étape 4 — Le réseau de neurones
+
+```{r model, message=FALSE, warning=FALSE}
+model_keras <- keras_model_sequential(input_shape = ncol(x_train_tbl)) %>%
+  layer_dense(units = 32, activation = "relu") %>%   # couche cachée 1 : 32 neurones
+  layer_dropout(rate = 0.3) %>%                      # éteint 30 % des neurones à chaque pas (anti-surapprentissage)
+  layer_dense(units = 16, activation = "relu") %>%   # couche cachée 2 : 16 neurones
+  layer_dropout(rate = 0.3) %>%
+  layer_dense(units = 1, activation = "sigmoid") %>% # sortie : probabilité de churn entre 0 et 1
+  compile(
+    optimizer = optimizer_adam(learning_rate = 0.001),   # méthode d'optimisation
+    loss      = "binary_crossentropy",                   # fonction de perte pour du 0/1
+    metrics   = list("accuracy", metric_auc(name = "auc"))
+  )
+
+# Le churn est rare : on donne plus de poids aux churners (rapport non-churners / churners)
+w <- sum(y_train_vec == 0) / sum(y_train_vec == 1)
+
+history <- fit(
+  model_keras,
+  x = as.matrix(x_train_tbl), y = y_train_vec,
+  batch_size = 50,            # 50 clients par mise à jour des poids
+  epochs = 100,               # 100 passages maximum sur les données
+  validation_split = 0.30,    # 30 % du train sert à surveiller le surapprentissage
+  class_weight = list("0" = 1, "1" = w),
+  callbacks = list(callback_early_stopping(
+    monitor = "val_auc", mode = "max", patience = 10,   # stop si l'AUC de validation stagne 10 époques
+    restore_best_weights = TRUE)),                      # et on garde les meilleurs poids
+  verbose = 0
+)
+```
+
+# Étape 5 — Sauvegarde, prédictions et évaluation
+
+```{r evaluate, message=FALSE, warning=FALSE}
+dir.create("model", showWarnings = FALSE)
+keras3::save_model(model_keras, "model/customer_churn_ecobank.keras", overwrite = TRUE)
+
+plot(history)   # courbes d'apprentissage : train vs validation
+
+# Probabilités prédites sur le test
+yhat_keras_prob_vec <- predict(model_keras, as.matrix(x_test_tbl)) %>% as.vector()
+
+# Classe prédite : seuil 0,5 (round)
+yhat_keras_class_vec <- round(yhat_keras_prob_vec)
+
+# Tableau regroupant vérité, classe prédite et probabilité (format attendu par yardstick)
+estimates_keras_tbl <- tibble(
+  truth      = as.factor(y_test_vec)         %>% fct_recode(yes = "1", no = "0"),
+  estimate   = as.factor(yhat_keras_class_vec) %>% fct_recode(yes = "1", no = "0"),
+  class_prob = yhat_keras_prob_vec
+)
+
+estimates_keras_tbl %>% conf_mat(truth, estimate)   # matrice de confusion
+estimates_keras_tbl %>% metrics(truth, estimate)    # accuracy + kappa
+estimates_keras_tbl %>% roc_auc(truth, class_prob, event_level = "second")  # "second" = yes
+
+# Précision, rappel, F1 pour la classe "yes" (= le churn)
+estimates_keras_tbl %>% precision(truth, estimate, event_level = "second")
+estimates_keras_tbl %>% recall(truth, estimate, event_level = "second")
+estimates_keras_tbl %>% f_meas(truth, estimate, beta = 1, event_level = "second")
+```
+
+Lecture pour les étudiants :
+
+- **Précision** : parmi les clients annoncés « churn », combien le sont vraiment ?
+- **Rappel** : parmi les vrais churners, combien en a-t-on trouvés ?
+- **AUC** : capacité à classer les churners au-dessus des autres, indépendamment du seuil.
+- Quand le churn est rare, l'accuracy est trompeuse (prédire « No » partout donne déjà ~93 %).
+
+# Étape 6 — Explication avec LIME
+
+LIME explique **un client à la fois** : quelles variables ont poussé la prédiction vers « churn » ou « no churn ».
+
+```{r lime, message=FALSE, warning=FALSE}
+# Adaptation de keras3 pour lime : on lui dit que c'est un modèle de classification
+# et comment obtenir les probabilités No / Yes.
+model_type.keras.src.models.sequential.Sequential <- function(x, ...) "classification"
+
+predict_model.keras.src.models.sequential.Sequential <- function(x, newdata, type, ...) {
+  pred <- predict(x, as.matrix(newdata), verbose = 0)[, 1]
+  data.frame(No = 1 - pred, Yes = pred)
+}
+
+# Probabilité de churn pour chaque client du test, rattachée à son ID
+predictions <- predict_model(model_keras, x_test_tbl, type = "raw") %>% as_tibble()
+test_tbl_with_ids$churn_prob <- predictions$Yes
+
+explainer <- lime::lime(x = x_train_tbl, model = model_keras, bin_continuous = FALSE)
+
+# Explication du 1er client du test, avec ses 4 variables les plus influentes
+explanation <- lime::explain(x_test_tbl[1, ], explainer,
+                             n_labels = 1, n_features = 4, kernel_width = 0.5)
+plot_features(explanation)
+
+# Les 6 clients les plus à risque
+idx <- order(predictions$Yes, decreasing = TRUE)[1:6]
+explanation <- lime::explain(x_test_tbl[idx, ], explainer,
+                             n_labels = 1, n_features = 6, kernel_width = 0.5)
+plot_features(explanation, ncol = 2)
+plot_explanations(explanation)   # vue d'ensemble (heatmap)
+```
+
+# Étape 7 — Test de robustesse : variables suspectes et graines
+
+Idée : si l'AUC reste identique sans certaines variables, elles ne portent pas le signal. Si elle s'effondre, ces variables sont soit très utiles, soit une **fuite de données** (information connue seulement après le churn).
+
+On répète chaque scénario avec 3 graines, car un réseau seul est bruité.
+
+```{r robustness, message=FALSE, warning=FALSE}
+# Contrôle de lifetime_contract : la distribution diffère-t-elle fortement entre churners et non-churners ?
+cat("Taux de churn (train) :", round(mean(train_tbl$Churn == "Yes"), 3), "\n")
+print(summary(train_tbl$lifetime_contract))
+print(train_tbl %>% group_by(Churn) %>%
+        summarise(n = n(), min = min(lifetime_contract), mediane = median(lifetime_contract),
+                  moyenne = mean(lifetime_contract), max = max(lifetime_contract)))
+
+# 4 scénarios = 4 listes de colonnes à retirer
+scenarios <- list(
+  avec_tout           = character(0),
+  sans_lifetime       = "lifetime_contract",
+  sans_Retention_Camp = c("Retention", "Campaign"),
+  sans_les_trois      = c("Retention", "Campaign", "lifetime_contract")
+)
+seeds <- 1:3
+
+# Fonction qui refait TOUT le pipeline (recipe + réseau + prédictions) pour un scénario et une graine
+run_model <- function(drop_cols, seed) {
+  tr <- select(train_tbl, -any_of(drop_cols))   # any_of : pas d'erreur si la colonne n'existe pas
+  te <- select(test_tbl,  -any_of(drop_cols))
+
+  rec <- recipe(Churn ~ ., data = tr) %>%
+    step_discretize(Current_Balance, options = list(cuts = 6)) %>%
+    step_dummy(all_nominal(), -all_outcomes()) %>%
+    step_center(all_predictors(), -all_outcomes()) %>%
+    step_scale(all_predictors(), -all_outcomes()) %>%
+    prep(data = tr)
+
+  x_tr <- as.matrix(select(bake(rec, tr), -Churn))
+  x_te <- as.matrix(select(bake(rec, te), -Churn))
+  y_tr <- as.integer(tr$Churn == "Yes")
+  y_te <- as.integer(te$Churn == "Yes")
+
+  set_random_seed(seed)   # fixe l'initialisation des poids pour cette graine
+  model <- keras_model_sequential(input_shape = ncol(x_tr)) %>%
+    layer_dense(units = 32, activation = "relu") %>%
+    layer_dropout(rate = 0.3) %>%
+    layer_dense(units = 16, activation = "relu") %>%
+    layer_dropout(rate = 0.3) %>%
+    layer_dense(units = 1, activation = "sigmoid") %>%
+    compile(optimizer = optimizer_adam(learning_rate = 0.001),
+            loss = "binary_crossentropy",
+            metrics = list("accuracy", metric_auc(name = "auc")))
+
+  w <- sum(y_tr == 0) / sum(y_tr == 1)
+  fit(model, x = x_tr, y = y_tr, batch_size = 50, epochs = 100, validation_split = 0.30,
+      class_weight = list("0" = 1, "1" = w),
+      callbacks = list(callback_early_stopping(monitor = "val_auc", mode = "max",
+                                               patience = 10, restore_best_weights = TRUE)),
+      verbose = 0)
+
+  prob <- predict(model, x_te, verbose = 0)[, 1]
+
+  # levels = c(1, 0) : "Yes" en premier, donc yardstick le traite comme classe positive par défaut
+  tibble(
+    truth    = factor(y_te, levels = c(1, 0), labels = c("Yes", "No")),
+    estimate = factor(as.integer(prob > 0.5), levels = c(1, 0), labels = c("Yes", "No")),
+    prob     = prob
+  )
+}
+
+# Boucle : chaque scénario x chaque graine -> une ligne de métriques
+results <- list(); conf_mats <- list()
+for (sc in names(scenarios)) {
+  for (s in seeds) {
+    cat("Scénario :", sc, "| graine :", s, "\n")
+    est <- run_model(scenarios[[sc]], s)
+    results[[length(results) + 1]] <- tibble(
+      scenario = sc, seed = s,
+      auc       = roc_auc(est, truth, prob)$.estimate,
+      accuracy  = accuracy(est, truth, estimate)$.estimate,
+      recall    = sens(est, truth, estimate)$.estimate,
+      precision = precision(est, truth, estimate)$.estimate
+    )
+    if (s == seeds[1]) conf_mats[[sc]] <- conf_mat(est, truth, estimate)  # 1 matrice par scénario
+  }
+}
+results_tbl <- bind_rows(results)
+
+# Moyenne et écart-type par scénario
+summary_tbl <- results_tbl %>%
+  group_by(scenario) %>%
+  summarise(across(c(auc, accuracy, recall, precision),
+                   list(mean = mean, sd = sd), .names = "{.col}_{.fn}"),
+            .groups = "drop")
+print(summary_tbl, width = Inf)
+
+for (sc in names(conf_mats)) {
+  cat("\nMatrice de confusion :", sc, "\n"); print(conf_mats[[sc]])
+}
+```
+
+Lecture :
+
+- Si l'écart entre scénarios est inférieur à l'écart-type entre graines, la différence n'est pas fiable.
+- AUC qui s'effondre sans une variable : elle porte le signal (ou une fuite) — vérifier qu'elle est connue **avant** le churn.
+- AUC qui reste ~0,97 partout : typique de données synthétiques générées par des règles simples.
+
+# Étape 8 — Graphiques de synthèse
+
+```{r plots, message=FALSE, warning=FALSE}
+# AUC moyenne par scénario : point = moyenne, barre = ±1 écart-type, cercles = chaque graine
+ggplot(summary_tbl, aes(x = reorder(scenario, auc_mean), y = auc_mean)) +
+  geom_errorbar(aes(ymin = auc_mean - auc_sd, ymax = auc_mean + auc_sd), width = 0.15) +
+  geom_point(size = 3) +
+  geom_point(data = results_tbl, aes(x = scenario, y = auc), alpha = 0.4, shape = 1, size = 2) +
+  geom_text(aes(label = sprintf("%.3f", auc_mean)), vjust = -1.2, size = 3.5) +
+  coord_flip() +
+  labs(title = "AUC moyenne par scénario",
+       subtitle = "Point = moyenne, barre = ± 1 écart-type, cercles = graines",
+       x = NULL, y = "AUC (jeu de test)") +
+  theme_minimal()
+ggsave("auc_par_scenario.png", width = 7, height = 4, dpi = 300)
+
+# Même idée pour AUC, rappel et précision côte à côte
+metrics_long <- results_tbl %>%
+  pivot_longer(c(auc, recall, precision), names_to = "metrique", values_to = "valeur") %>%
+  mutate(metrique = factor(metrique, levels = c("auc", "recall", "precision"),
+                           labels = c("AUC", "Rappel", "Précision")))
+
+metrics_sum <- metrics_long %>%
+  group_by(scenario, metrique) %>%
+  summarise(moy = mean(valeur), sd = sd(valeur), .groups = "drop")
+
+p <- ggplot(metrics_sum, aes(x = scenario, y = moy)) +
+  geom_errorbar(aes(ymin = moy - sd, ymax = moy + sd), width = 0.15) +
+  geom_point(size = 3) +
+  geom_point(data = metrics_long, aes(y = valeur), alpha = 0.4, shape = 1, size = 2) +
+  geom_text(aes(label = sprintf("%.3f", moy)), vjust = -1.2, size = 3) +
+  facet_wrap(~ metrique, scales = "free_y") +
+  labs(title = "Performance par scénario",
+       subtitle = "Point = moyenne, barre = ± 1 écart-type, cercles = graines",
+       x = NULL, y = NULL) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+p
+ggsave("metriques_par_scenario.png", p, width = 11, height = 4.5, dpi = 300)
+```
+
+---
+
+# Points de vigilance (à corriger avant de montrer aux étudiants)
+
+1. **`lifetime_contract`** : `Creation_Year` est une année, pas une date. `interval()` ne donne donc pas une vraie durée en mois. Convertir d'abord en date, par exemple `as.Date(paste0(Creation_Year, "-01-01"))`. Et comme `Last_Active_Date` est liée au churn, cette variable peut créer une fuite.
+2. **Code répété** : le chargement, le nettoyage, le split et la recipe apparaissaient 3 fois dans le Rmd d'origine. Ici ils sont gardés une seule fois. Mieux : les mettre dans un script ou une fonction.
+3. **`validation_split = 0.30`** prend les 30 % **derniers** des lignes sans mélanger. Si les données sont triées, la validation est biaisée : mélanger avant, ou utiliser un jeu de validation explicite.
+4. **`event_level`** : dans `estimates_keras_tbl`, les niveaux sont `no, yes`, donc le « premier » niveau est `no`. Pour mesurer le churn, utiliser `event_level = "second"`. Dans `run_model`, les niveaux sont `Yes, No`, donc le défaut convient.
+5. **Seuil de 0,5 + poids de classe** : produit beaucoup de faux positifs quand le churn est rare. Montrer aux étudiants l'effet d'un autre seuil.
+6. **`save(list = ls(), file = 'Data_In/...')`** : échoue si le dossier n'existe pas, et sauvegarde tout l'environnement. Préférer sauvegarder uniquement le modèle et la recipe.
+7. **Texte rédigé en dehors du code** (conclusions, « Lecture ») : à réécrire dans tes mots avec tes chiffres finaux avant diffusion.
